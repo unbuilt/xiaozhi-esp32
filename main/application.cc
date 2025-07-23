@@ -6,6 +6,7 @@
 #include "audio_codec.h"
 #include "mqtt_protocol.h"
 #include "websocket_protocol.h"
+#include "realtime_protocol.h"
 #include "font_awesome_symbols.h"
 #include "iot/thing_manager.h"
 #include "assets/lang_config.h"
@@ -464,7 +465,11 @@ void Application::Start() {
     McpServer::GetInstance().AddCommonTools();
 #endif
 
-    if (ota_.HasMqttConfig()) {
+    bool USE_VOICE_LIVE = true;
+    if (USE_VOICE_LIVE) {
+        ESP_LOGI(TAG, "Using OpenAI Realtime API protocol");
+        protocol_ = std::make_unique<RealtimeProtocol>();
+    } else if (ota_.HasMqttConfig()) {
         protocol_ = std::make_unique<MqttProtocol>();
     } else if (ota_.HasWebsocketConfig()) {
         protocol_ = std::make_unique<WebsocketProtocol>();
@@ -554,6 +559,35 @@ void Application::Start() {
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
+        } else if (strcmp(type->valuestring, "response.content_part.done") == 0) {
+            auto part = cJSON_GetObjectItem(root, "part");
+            if (cJSON_IsObject(part)) {
+                auto text = cJSON_GetObjectItem(part, "text");
+                if (cJSON_IsString(text)) {
+                    ESP_LOGI(TAG, ">> %s", text->valuestring);
+                    Schedule([this, display, message = std::string(text->valuestring)]() {
+                        display->SetChatMessage("user", message.c_str());
+                    });
+                }
+            }
+        } else if (strcmp(type->valuestring, "response.output_item.done") == 0) {
+                Schedule([this]() {
+                    background_task_->WaitForCompletion();
+                    if (device_state_ == kDeviceStateSpeaking) {
+                        if (listening_mode_ == kListeningModeManualStop) {
+                            SetDeviceState(kDeviceStateIdle);
+                        } else {
+                            SetDeviceState(kDeviceStateListening);
+                        }
+                    }
+                });
+        } else if (strcmp(type->valuestring, "input_audio_buffer.speech_stopped") == 0) {
+                Schedule([this]() {
+                    aborted_ = false;
+                    if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
+                        SetDeviceState(kDeviceStateSpeaking);
+                    }
+                });
 #if CONFIG_IOT_PROTOCOL_MCP
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
@@ -611,9 +645,11 @@ void Application::Start() {
             }
         }
         background_task_->Schedule([this, data = std::move(data)]() mutable {
-            opus_encoder_->Encode(std::move(data), [this](std::vector<uint8_t>&& opus) {
+            std::vector<int16_t> pcm_data = data; // Copy for use in lambda
+            opus_encoder_->Encode(std::move(data), [this, pcm_data = std::move(pcm_data)](std::vector<uint8_t>&& opus) mutable {
                 AudioStreamPacket packet;
                 packet.payload = std::move(opus);
+                packet.pcm_data = std::move(pcm_data);
 #ifdef CONFIG_USE_SERVER_AEC
                 {
                     std::lock_guard<std::mutex> lock(timestamp_mutex_);
