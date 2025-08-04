@@ -5,6 +5,7 @@
 #include "audio_codec.h"
 #include "mqtt_protocol.h"
 #include "websocket_protocol.h"
+#include "realtime_protocol.h"
 #include "font_awesome_symbols.h"
 #include "assets/lang_config.h"
 #include "mcp_server.h"
@@ -367,7 +368,11 @@ void Application::Start() {
     // Add MCP common tools before initializing the protocol
     McpServer::GetInstance().AddCommonTools();
 
-    if (ota.HasMqttConfig()) {
+    bool USE_VOICE_LIVE = true;
+    if (USE_VOICE_LIVE) {
+        ESP_LOGI(TAG, "Using OpenAI Realtime API protocol");
+        protocol_ = std::make_unique<RealtimeProtocol>();
+    } else if (ota.HasMqttConfig()) {
         protocol_ = std::make_unique<MqttProtocol>();
     } else if (ota.HasWebsocketConfig()) {
         protocol_ = std::make_unique<WebsocketProtocol>();
@@ -381,6 +386,8 @@ void Application::Start() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        ESP_LOGI(TAG, "Received %d bytes of audio data", (int)packet->pcm_data.size());
+        ESP_LOGI(TAG, "Device state: %s", STATE_STRINGS[device_state_]);
         if (device_state_ == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
@@ -445,6 +452,50 @@ void Application::Start() {
                 Schedule([this, display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
                 });
+            }
+        } else if (strcmp(type->valuestring, "response.content_part.done") == 0) {
+            auto part = cJSON_GetObjectItem(root, "part");
+            if (cJSON_IsObject(part)) {
+                auto text = cJSON_GetObjectItem(part, "text");
+                if (cJSON_IsString(text)) {
+                    ESP_LOGI(TAG, ">> %s", text->valuestring);
+                    Schedule([this, display, message = std::string(text->valuestring)]() {
+                        display->SetChatMessage("user", message.c_str());
+                    });
+                }
+            }
+        } else if (strcmp(type->valuestring, "response.output_item.done") == 0) {
+                Schedule([this]() {
+                    if (device_state_ == kDeviceStateSpeaking) {
+                        if (listening_mode_ == kListeningModeManualStop) {
+                            SetDeviceState(kDeviceStateIdle);
+                        } else {
+                            SetDeviceState(kDeviceStateListening);
+                        }
+                    }
+                });
+        } else if (strcmp(type->valuestring, "input_audio_buffer.speech_stopped") == 0) {
+            ESP_LOGI(TAG, "Speech stopped, resetting device state to Speaking");
+                Schedule([this]() {
+                    aborted_ = false;
+                    if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
+                        SetDeviceState(kDeviceStateSpeaking);
+                    }
+                });
+                if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
+                    SetDeviceState(kDeviceStateSpeaking);
+                }                
+                display->SetStatus(Lang::Strings::SPEAKING);
+        } else if (strcmp(type->valuestring, "response.content_part.added") == 0) {
+            auto part = cJSON_GetObjectItem(root, "part");
+            if (cJSON_IsObject(part)) {
+                auto text = cJSON_GetObjectItem(part, "audio");
+                if (cJSON_IsString(text)) {
+                    ESP_LOGI(TAG, ">> %s", text->valuestring);
+                    Schedule([this, display, message = std::string(text->valuestring)]() {
+                        display->SetChatMessage("user", message.c_str());
+                    });
+                }
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");

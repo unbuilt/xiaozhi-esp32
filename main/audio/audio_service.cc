@@ -330,7 +330,12 @@ void AudioService::OpusCodecTask() {
             auto task = std::make_unique<AudioTask>();
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->timestamp = packet->timestamp;
-
+            task->pcm = std::move(packet->pcm_data);
+            lock.lock();
+            audio_playback_queue_.push_back(std::move(task));
+            audio_queue_cv_.notify_all();
+            lock.unlock();
+/*
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             if (opus_decoder_->Decode(std::move(packet->payload), task->pcm)) {
                 // Resample if the sample rate is different
@@ -348,6 +353,7 @@ void AudioService::OpusCodecTask() {
                 ESP_LOGE(TAG, "Failed to decode audio");
                 lock.lock();
             }
+*/
             debug_statistics_.decode_count++;
         }
         
@@ -362,10 +368,13 @@ void AudioService::OpusCodecTask() {
             packet->frame_duration = OPUS_FRAME_DURATION_MS;
             packet->sample_rate = 16000;
             packet->timestamp = task->timestamp;
+            packet->pcm_data = std::move(task->pcm);
+            /*
             if (!opus_encoder_->Encode(std::move(task->pcm), packet->payload)) {
                 ESP_LOGE(TAG, "Failed to encode audio");
                 continue;
             }
+            */
 
             if (task->type == kAudioTaskTypeEncodeToSendQueue) {
                 {

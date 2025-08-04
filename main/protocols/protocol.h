@@ -12,6 +12,7 @@ struct AudioStreamPacket {
     int frame_duration = 0;
     uint32_t timestamp = 0;
     std::vector<uint8_t> payload;
+    std::vector<int16_t> pcm_data; // PCM data
 };
 
 struct BinaryProtocol2 {
